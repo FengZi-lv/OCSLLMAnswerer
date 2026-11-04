@@ -127,15 +127,15 @@ def get_chatgpt_answer(title, options, original_type):
     # 根据题型生成特定指令
     special_instruction = ""
     if original_type == "multiple":
-        special_instruction = "重要提示：这是一道【多选题】，请务必仔细分析所有选项，选出所有正确的答案，并严格用 '#' 号分隔（例如：A#C#D）。不要漏选！"
+        special_instruction = "这是一道【多选题】，请务必仔细分析所有选项，选出所有正确的答案，并严格用 '#' 号分隔（例如：A#C#D）。不要漏选！"
     elif original_type == "completion":
-        special_instruction = "重要提示：这是一道【填空题】，请直接输出最准确的填空内容，不要输出选项字母。"
+        special_instruction = "这是一道【填空题】，请直接输出最准确的填空内容，不要输出选项字母。"
     elif original_type == "judgement":
-        special_instruction = "重要提示：这是一道【判断题】，answer 只能填写‘对’或‘错’，不要输出选项字母。"
+        special_instruction = "这是一道【判断题】，answer 只能填写‘对’或‘错’，不要输出选项字母。"
 
     # 简单的 Prompt，不做过多修饰，保持核心逻辑
     prompt = f"""
-你是一个专业的学术助教。请仔细阅读题目和选项，选出最正确的答案。
+请仔细阅读题目和选项，选出最正确的答案。
 
 题目: {title}
 选项: {options}
