@@ -1,6 +1,22 @@
-.runtime
-__pycache__
-.pytest_cache
-venv
-log
+# Local configuration and credentials
 .env
+.env.*
+!.env.template
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Build artifacts and runtime data
+build/
+dist/
+*.egg-info/
+.runtime/
+log/
+*.log
+
+# Editor settings
+.vscode/

@@ -1,7 +1,10 @@
 import os
 import json
 import re
+import time
+import uuid
 from datetime import datetime
+from urllib.parse import urlparse
 from flask import Flask, request, jsonify
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -24,8 +27,20 @@ if not api_key:
 
 client = OpenAI(
     api_key=api_key,
-    base_url=base_url if base_url else None
+    base_url=base_url if base_url else None,
+    timeout=float(os.getenv("OPENAI_TIMEOUT_SECONDS", "50")),
+    max_retries=0,
 )
+
+ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer": {"type": "string"},
+        "analysis": {"type": "string"},
+    },
+    "required": ["answer", "analysis"],
+    "additionalProperties": False,
+}
 
 
 def log_info(msg):
@@ -52,7 +67,8 @@ def log_request(title, options, q_type):
         print(f"{Fore.BLUE}选项:{Style.RESET_ALL} \n{options.strip()}")
 
 
-def log_response(answer, analysis):
+def log_response(request_id, answer, analysis):
+    log_info(f"请求 {request_id} 的模型结果:")
     print(f"{Fore.MAGENTA}答案:{Style.RESET_ALL} {answer}")
     print(f"{Fore.MAGENTA}解析:{Style.RESET_ALL} {analysis}")
 
@@ -65,6 +81,40 @@ TYPE_MAPPING = {
     "completion": "填空题",
     "unknown": "未知类型"
 }
+
+JUDGEMENT_VALUES = {
+    **{word: "对" for word in ("是", "对", "正确", "确定", "√", "对的", "是的", "正确的", "true", "t", "yes", "1")},
+    **{word: "错" for word in ("非", "否", "错", "错误", "×", "x", "错的", "不对", "不正确的", "不正确", "不是", "不是的", "false", "f", "no", "0")},
+}
+
+
+def normalize_judgement_answer(answer, options):
+    """将判断题答案转换为 OCS 可识别的“对”或“错”。"""
+    labels = {}
+    for line in options.splitlines():
+        match = re.fullmatch(r"\s*([A-Za-z])\s*[.．、:：)）]\s*(.*?)\s*", line)
+        if match:
+            label = match.group(1).upper()
+            value = JUDGEMENT_VALUES.get(match.group(2).strip().lower())
+            if label in labels:
+                raise ValueError(f"判断题选项 {label} 重复")
+            labels[label] = value
+
+    answer = answer.strip()
+    label_match = re.fullmatch(r"([A-Za-z])(?:\s*[.．、:：)）]\s*(.*))?", answer)
+    if label_match:
+        label = label_match.group(1).upper()
+        if label in labels:
+            value = labels[label]
+            text = label_match.group(2)
+            if value is None or (text and JUDGEMENT_VALUES.get(text.strip().lower()) != value):
+                raise ValueError(f"判断题答案 {answer} 与选项不匹配")
+            return value
+
+    value = JUDGEMENT_VALUES.get(answer.lower())
+    if value is not None:
+        return value
+    raise ValueError(f"无法将判断题答案 {answer} 对应到对或错")
 
 
 def get_chatgpt_answer(title, options, original_type):
@@ -81,7 +131,7 @@ def get_chatgpt_answer(title, options, original_type):
     elif original_type == "completion":
         special_instruction = "重要提示：这是一道【填空题】，请直接输出最准确的填空内容，不要输出选项字母。"
     elif original_type == "judgement":
-        special_instruction = "重要提示：这是一道【判断题】，请根据选项回答正确或错误。"
+        special_instruction = "重要提示：这是一道【判断题】，answer 只能填写‘对’或‘错’，不要输出选项字母。"
 
     # 简单的 Prompt，不做过多修饰，保持核心逻辑
     prompt = f"""
@@ -92,44 +142,74 @@ def get_chatgpt_answer(title, options, original_type):
 题目类型: {question_type}
 {special_instruction}
 
-请严格遵守以下规则：
-1. 仅输出一个合法的 JSON 对象。
-2. 不要包含 Markdown 标记。
-3. JSON 格式必须如下：
-{{
-    "answer": "这里填最准确的一个选项内容。如果是多选，用#号分隔",
-    "analysis": "这里填写简短的解析"
-}}
+answer 填写最准确的答案，多选答案使用 # 分隔；analysis 填写简短解析。
 """
-    try:
+    messages = [
+        {"role": "system", "content": "你是一个专业的做题助手。"},
+        {"role": "user", "content": prompt},
+    ]
+    model = os.getenv("OPENAI_MODEL", "").strip()
+    if not model:
+        raise ValueError("请设置 OPENAI_MODEL")
+    api_format = os.getenv("OPENAI_API_FORMAT", "chat_completions").strip().lower()
+    # OpenRouter 默认可能将请求路由到不支持部分参数的上游。
+    provider_options = (
+        {"extra_body": {"provider": {"require_parameters": True}}}
+        if base_url and urlparse(base_url).hostname == "openrouter.ai" else {}
+    )
+    if api_format == "chat_completions":
         response = client.chat.completions.create(
-            model=os.getenv("OPENAI_MODEL", "gpt-3.5-turbo"),
-            messages=[
-                {"role": "system", "content": "你是一个只输出 JSON 的专业做题助手。"},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.3,
+            model=model,
+            messages=messages,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "question_answer",
+                    "strict": True,
+                    "schema": ANSWER_SCHEMA,
+                },
+            },
+            **provider_options,
         )
-        content = response.choices[0].message.content.strip()
+        if not response.choices:
+            raise ValueError("模型未返回候选结果")
+        choice = response.choices[0]
+        if choice.finish_reason != "stop":
+            raise ValueError(f"模型回答未正常完成: {choice.finish_reason}")
+        content = choice.message.content
+    elif api_format == "responses":
+        response = client.responses.create(
+            model=model,
+            input=messages,
+            text={"format": {
+                "type": "json_schema",
+                "name": "question_answer",
+                "strict": True,
+                "schema": ANSWER_SCHEMA,
+            }},
+            **provider_options,
+        )
+        if response.status != "completed":
+            raise ValueError(f"模型回答未正常完成: {response.status}")
+        content = response.output_text
+    else:
+        raise ValueError("OPENAI_API_FORMAT 必须是 chat_completions 或 responses")
 
-        # 清洗逻辑
-        content = re.sub(r'<think>.*?</think>', '',
-                         content, flags=re.DOTALL).strip()
-        if content.startswith("```json"):
-            content = content[7:]
-        if content.endswith("```"):
-            content = content[:-3]
-        content = content.strip()
-
-        match = re.search(r'\{.*\}', content, re.DOTALL)
-        if match:
-            content = match.group(0)
-
-        result = json.loads(content)
-        return result
-    except Exception as e:
-        log_error(f"OpenAI 调用或解析失败: {e}")
-        return {"answer": "未知", "analysis": "服务器处理出错"}
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("模型未返回文本答案，可能拒绝回答")
+    result = json.loads(content)
+    if not isinstance(result, dict):
+        raise ValueError("模型返回的结果不是 JSON 对象")
+    answer = result.get("answer")
+    analysis = result.get("analysis")
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("模型返回的 answer 必须是非空字符串")
+    if not isinstance(analysis, str):
+        raise ValueError("模型返回的 analysis 必须是字符串")
+    answer = answer.strip()
+    if original_type == "judgement":
+        answer = normalize_judgement_answer(answer, options)
+    return {"answer": answer, "analysis": analysis.strip()}
 
 
 @app.route('/', methods=['GET', 'HEAD'])
@@ -139,47 +219,50 @@ def index():
 
 @app.route('/search', methods=['POST'])
 def search_answer():
+    started = time.monotonic()
+    request_id = uuid.uuid4().hex[:8]
     try:
         data = request.get_json(force=True, silent=True)
-        if data is None:
-            try:
-                data = json.loads(request.data)
-            except Exception:
-                return jsonify({"code": 0, "msg": "无法解析 JSON 数据"}), 400
+        if not isinstance(data, dict):
+            return jsonify({"code": 0, "msg": "请求数据必须是 JSON 对象"}), 400
 
         title = data.get('title', '')
         options = data.get('options', '')
         q_type = data.get('type', 'Unknown')
 
+        if not isinstance(title, str) or not title.strip():
+            return jsonify({"code": 0, "msg": "题目为空或格式错误"}), 400
+        if not isinstance(options, str) or not isinstance(q_type, str):
+            return jsonify({"code": 0, "msg": "选项和题目类型必须是字符串"}), 400
         if options:
             # 清理选项：去除每一行的前后空格，并过滤掉空行，重新组合
             options = "\n".join([line.strip()
                                 for line in options.split('\n') if line.strip()])
 
-        if not title:
-            return jsonify({"code": 0, "msg": "题目为空"}), 400
-
         # 获取中文题型名称用于日志显示
         display_type = TYPE_MAPPING.get(q_type, q_type)
         log_request(title, options, display_type)
+        log_info(f"请求 {request_id} 开始，API 格式: {os.getenv('OPENAI_API_FORMAT', 'chat_completions')}")
 
         result = get_chatgpt_answer(title, options, q_type)
 
-        answer = result.get("answer", "未知")
-        analysis = result.get("analysis", "无解析")
+        answer = result["answer"]
+        analysis = result["analysis"]
 
-        log_response(answer, analysis)
-
-        return jsonify({
+        log_response(request_id, answer, analysis)
+        response = jsonify({
             "code": 1,
             "question": title,
             "answer": answer,
             "analysis": analysis
         })
+        log_info(f"请求 {request_id} 已准备响应，耗时 {time.monotonic() - started:.1f} 秒")
+        return response
 
     except Exception as e:
-        log_error(f"服务器内部错误: {e}")
-        return jsonify({"code": 0, "msg": str(e)}), 500
+        log_error(f"请求 {request_id} 失败，耗时 {time.monotonic() - started:.1f} 秒: {type(e).__name__}: {e}")
+        # 使用 HTTP 200 让 OCS 的 handler 能读取业务错误，而不是把错误当作答案。
+        return jsonify({"code": 0, "msg": f"模型调用或结果解析失败，请检查服务端日志（请求 {request_id}）", "request_id": request_id})
 
 
 if __name__ == '__main__':
