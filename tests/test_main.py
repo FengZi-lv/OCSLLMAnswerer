@@ -41,6 +41,40 @@ class SearchTests(unittest.TestCase):
         with patch.dict(os.environ, {"OPENAI_API_FORMAT": api_format}):
             return self.flask.post("/search", json={"title": "题目", "options": options, "type": question_type})
 
+    def test_image_order_and_protocols(self):
+        png = "data:image/png;base64,iVBORw0KGgo="
+        images = [png, "data:image/png;base64,iVBORw0KGgoA"]
+        data = dict(title="original", suggestion_title="题 [图片1]", images=images,
+                    suggestion_options="A. [图片2]", type="single")
+        for fmt in ("responses", "chat_completions"):
+            with patch.dict(os.environ, {"OPENAI_API_FORMAT": fmt}):
+                result = self.flask.post("/search", json=data).get_json()
+            self.assertEqual(result["question"], "original")
+            body = self.requests[-1][1]
+            content = (body.get("input") or body.get("messages"))[-1]["content"]
+            self.assertIn("题 [图片1]", content[0]["text"])
+            self.assertIn("A. [图片2]", content[0]["text"])
+            urls = [part["image_url"] for part in content[1:]]
+            if fmt == "chat_completions":
+                urls = [item["url"] for item in urls]
+            self.assertEqual(urls, images)
+
+    def test_image_error_does_not_log_payload(self):
+        data = dict(title="private-title", suggestion_title="[图片1] private-label",
+                    images=["data:image/png;base64,iVBORw0KGgo="])
+        with patch.object(main, "get_chatgpt_answer", side_effect=ValueError("private-error")), \
+                patch("builtins.print") as output:
+            result = self.flask.post("/search", json=data)
+        self.assertEqual(result.get_json()["code"], 0)
+        self.assertNotIn("private-", str(output.call_args_list))
+
+    def test_invalid_images_do_not_call_model(self):
+        for images in (["https://example.org"], ["data:image/png;base64,??"],
+                       ["data:image/png;base64,iVBORw0KGgo="]):
+            response = self.flask.post("/search", json=dict(title="[图片2]", images=images))
+            self.assertEqual(response.status_code, 400)
+        self.assertFalse(self.requests)
+
     def test_judgement_letters_follow_the_actual_option_order(self):
         cases = [
             ("A. 错\nB. 对", "B", "对"),
