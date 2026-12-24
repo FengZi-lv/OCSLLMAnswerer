@@ -70,7 +70,7 @@ uv run --locked python -m unittest discover -s tests -v
 ```json
 [
     {
-        "name": "AI题库",
+        "name": "AI答题",
         "homepage": "http://localhost:5000",
         "url": "http://localhost:5000/search",
         "method": "post",
@@ -79,7 +79,10 @@ uv run --locked python -m unittest discover -s tests -v
         "data": {
             "title": "${title}",
             "options": "${options}",
-            "type": "${type}"
+            "type": "${type}",
+            "images": "${images}",
+            "suggestion_title": "${suggestion_title}",
+            "suggestion_options": "${suggestion_options}"
         },
         "handler": "return (res) => res.code === 1 ? [res.question, res.answer, {ai: res.analysis}] : [res.msg || '题库查询失败', undefined]"
     }
@@ -89,6 +92,12 @@ uv run --locked python -m unittest discover -s tests -v
 > 配置导入后才会更新 OCS 中的处理器；如果继续使用旧配置，失败时 OCS 不会显示服务端返回的提示。错误的详情和请求编号可在服务端日志查看。
 
 
+
+## 图片题和公式题
+
+在 OCS 中重新导入上面的配置或 `ocs_config.json`，开启「图片题优化」。请先确认题目及图片允许发送给所选模型服务商。模型须同时支持图片输入和严格结构化输出。
+
+`images` 为按编号排列的 PNG data URL 数组，`suggestion_title` 和 `suggestion_options` 用 `[图片1]` 等标记图片位置。未提供替换文本时沿用对应的原文。最多接收 16 张图片，整个请求上限 24 MiB。无图片时沿用纯文本请求。
 
 ## ⚠️ 免责声明
 

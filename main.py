@@ -1,3 +1,4 @@
+import base64
 import os
 import json
 import re
@@ -5,6 +6,7 @@ import time
 import uuid
 from datetime import datetime
 from urllib.parse import urlparse
+from werkzeug.exceptions import RequestEntityTooLarge
 from flask import Flask, request, jsonify
 from openai import OpenAI
 from dotenv import load_dotenv
@@ -17,6 +19,7 @@ init(autoreset=True)
 load_dotenv()
 
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 24 * 1024 * 1024
 
 # 配置 OpenAI 客户端
 api_key = os.getenv("OPENAI_API_KEY")
@@ -117,7 +120,32 @@ def normalize_judgement_answer(answer, options):
     raise ValueError(f"无法将判断题答案 {answer} 对应到对或错")
 
 
-def get_chatgpt_answer(title, options, original_type):
+def image_context(data, title, options):
+    images = data.get("images")
+    if images is None or images == "" or images == []:
+        return title, options, []
+    if not isinstance(images, list) or len(images) > 16:
+        raise ValueError("images 应为最多 16 张图片的数组")
+    for image in images:
+        if not isinstance(image, str) or not image.startswith("data:image/png;base64,"):
+            raise ValueError("仅接受 OCS 的 PNG data URL")
+        try:
+            raw = base64.b64decode(image.split(",", 1)[1], validate=True)
+        except ValueError:
+            raise ValueError("图片 Base64 无效") from None
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("图片不是 PNG")
+    title = data.get("suggestion_title") or title
+    options = data.get("suggestion_options") or options
+    if not isinstance(title, str) or not isinstance(options, str):
+        raise ValueError("图片题干和选项必须是字符串")
+    refs = set(re.findall(r"\[图片([0-9]+)\]", title + "\n" + options))
+    if refs != {str(i) for i in range(1, len(images) + 1)}:
+        raise ValueError("图片编号与上传图片不匹配")
+    return title, options, images
+
+
+def get_chatgpt_answer(title, options, original_type, images=()):
     """
     调用 ChatGPT 获取答案
     """
@@ -152,6 +180,15 @@ answer 填写最准确的答案，多选答案使用 # 分隔；analysis 填写�
     if not model:
         raise ValueError("请设置 OPENAI_MODEL")
     api_format = os.getenv("OPENAI_API_FORMAT", "chat_completions").strip().lower()
+    if images:
+        prompt += "\n附图按 [图片1]、[图片2] 等编号顺序排列，请对应题干和选项识别图形及公式。"
+        if api_format == "responses":
+            parts = [{"type": "input_text", "text": prompt}]
+            parts.extend({"type": "input_image", "image_url": img} for img in images)
+        else:
+            parts = [{"type": "text", "text": prompt}]
+            parts.extend({"type": "image_url", "image_url": {"url": img}} for img in images)
+        messages[-1]["content"] = parts
     # OpenRouter 默认可能将请求路由到不支持部分参数的上游。
     provider_options = (
         {"extra_body": {"provider": {"require_parameters": True}}}
@@ -221,6 +258,7 @@ def index():
 def search_answer():
     started = time.monotonic()
     request_id = uuid.uuid4().hex[:8]
+    images = []
     try:
         data = request.get_json(force=True, silent=True)
         if not isinstance(data, dict):
@@ -230,7 +268,12 @@ def search_answer():
         options = data.get('options', '')
         q_type = data.get('type', 'Unknown')
 
-        if not isinstance(title, str) or not title.strip():
+        original_title = title
+        try:
+            title, options, images = image_context(data, title, options)
+        except ValueError as exc:
+            return jsonify({"code": 0, "msg": str(exc)}), 400
+        if not isinstance(original_title, str) or not isinstance(title, str) or not title.strip():
             return jsonify({"code": 0, "msg": "题目为空或格式错误"}), 400
         if not isinstance(options, str) or not isinstance(q_type, str):
             return jsonify({"code": 0, "msg": "选项和题目类型必须是字符串"}), 400
@@ -241,26 +284,33 @@ def search_answer():
 
         # 获取中文题型名称用于日志显示
         display_type = TYPE_MAPPING.get(q_type, q_type)
-        log_request(title, options, display_type)
+        if images:
+            log_info(f"请求 {request_id} 包含 {len(images)} 张图片")
+        else:
+            log_request(title, options, display_type)
         log_info(f"请求 {request_id} 开始，API 格式: {os.getenv('OPENAI_API_FORMAT', 'chat_completions')}")
 
-        result = get_chatgpt_answer(title, options, q_type)
+        result = get_chatgpt_answer(title, options, q_type, images)
 
         answer = result["answer"]
         analysis = result["analysis"]
 
-        log_response(request_id, answer, analysis)
+        if not images:
+            log_response(request_id, answer, analysis)
         response = jsonify({
             "code": 1,
-            "question": title,
+            "question": original_title or title,
             "answer": answer,
             "analysis": analysis
         })
         log_info(f"请求 {request_id} 已准备响应，耗时 {time.monotonic() - started:.1f} 秒")
         return response
 
+    except RequestEntityTooLarge:
+        return jsonify({"code": 0, "msg": "请求超过 24 MiB"}), 413
     except Exception as e:
-        log_error(f"请求 {request_id} 失败，耗时 {time.monotonic() - started:.1f} 秒: {type(e).__name__}: {e}")
+        detail = type(e).__name__
+        log_error(f"请求 {request_id} 失败，耗时 {time.monotonic() - started:.1f} 秒: {detail}")
         # 使用 HTTP 200 让 OCS 的 handler 能读取业务错误，而不是把错误当作答案。
         return jsonify({"code": 0, "msg": f"模型调用或结果解析失败，请检查服务端日志（请求 {request_id}）", "request_id": request_id})
 
